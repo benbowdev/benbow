@@ -43,10 +43,31 @@ file removed at once, when stdin carries the SQL).
 
 ## Push (staging only)
 
-A snapshot of the local site first, then the synced folders are uploaded
-(changed files only) and the database replaces the staging one, with the
-local address replaced by the staging one: `wp search-replace --export`
-writes the converted dump without changing the local database.
+1. A snapshot of the local site.
+2. Before anything changes on the server, Benbow reads its PHP version
+   and refuses to push when it is older than the site's (a theme that needs
+   PHP 8.2 breaks on 8.1); `--ignore-php` pushes anyway. Over SSH this is
+   the command line PHP, which may differ from the web one, so it only
+   warns.
+3. Benbow saves the staging database to
+   `data/backups/<site>/push-<remote>-<time>/database.sql.gz` and reads it
+   back to the end. It keeps the last 5 pushes per remote.
+4. Benbow uploads the synced folders (changed files only), after copying
+   each remote file it is about to replace into the same folder, under
+   `files/`. It reads back the size of every upload and stops when the
+   server kept fewer bytes than it sent.
+5. The database replaces the staging one, with the local address replaced
+   by the staging one: `wp search-replace --export` writes the converted
+   dump without changing the local database. Collations the server lacks
+   are rewritten in table definitions only (`utf8mb4_0900_*` and
+   `utf8mb4_unicode_520_ci` become `utf8mb4_unicode_ci`, `utf8mb3` becomes
+   `utf8`); rows are sent as they are.
+6. If the import fails, Benbow loads the saved database back and the error
+   says so. It does not put files back: they are in `files/`.
+
+FTPS stays on TLS 1.2: some shared hosts' FTP servers lose the end of an
+upload sent over TLS 1.3 and still report success. FTP logins may contain
+`@` (Aruba's look like `123456@aruba.it`).
 
 ## The PHP bridge (hosts without SSH)
 

@@ -4,10 +4,15 @@
 package remote
 
 import (
+	"crypto/tls"
+	"io"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/benbowdev/benbow/internal/errcode"
+	"github.com/benbowdev/benbow/internal/mysql"
 )
 
 func TestSkipper(t *testing.T) {
@@ -52,5 +57,38 @@ func TestBridgeSource(t *testing.T) {
 	}
 	if !strings.Contains(src, "hash_equals") || !strings.Contains(src, "unlink(__FILE__)") {
 		t.Fatal("bridge lacks its checks")
+	}
+}
+
+// Aruba's FTP server cut uploads short over TLS 1.3 (2026-12-04).
+func TestFTPSStaysOnTLS12(t *testing.T) {
+	c := ftpsTLS("ftp.example.com")
+	if c.MaxVersion != tls.VersionTLS12 || c.MinVersion != tls.VersionTLS12 || c.ServerName != "ftp.example.com" {
+		t.Fatalf("tls config = min %x max %x name %q", c.MinVersion, c.MaxVersion, c.ServerName)
+	}
+}
+
+func TestCheckStored(t *testing.T) {
+	if err := checkStored("a.php", 64714, 64714); err != nil {
+		t.Fatal(err)
+	}
+	for _, kept := range []int64{0, 11860} {
+		err := checkStored("a.php", 64714, kept)
+		if errcode.Code(err) != errcode.Service || !strings.Contains(err.Error(), "cut short") {
+			t.Fatalf("kept %d: %v", kept, err)
+		}
+	}
+	cr := &countingReader{r: strings.NewReader("hello")}
+	if b, _ := io.ReadAll(cr); string(b) != "hello" || cr.n != 5 {
+		t.Fatalf("counted %d", cr.n)
+	}
+}
+
+// The bridge asks the server about every name Compat needs.
+func TestBridgeAsksCompatNames(t *testing.T) {
+	for _, n := range mysql.CompatNames {
+		if !strings.Contains(bridgePHP, "'"+n+"'") {
+			t.Errorf("bridge does not ask about %s", n)
+		}
 	}
 }

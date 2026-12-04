@@ -447,6 +447,8 @@ public struct SyncResult: Codable, Sendable, Hashable {
     public var urlFrom: String?
     public var urlTo: String?
     public var snapshot: String?
+    /// Where a push saved the remote database and the files it replaced.
+    public var backup: String?
     public var steps: [String]
 }
 

@@ -161,6 +161,7 @@ func (a *app) pushCmd() *cobra.Command {
 	}
 	syncFlags(cmd, &o)
 	cmd.Flags().BoolVar(&yes, "yes", false, "do not ask")
+	cmd.Flags().BoolVar(&o.IgnorePHP, "ignore-php", false, "push even if the server's PHP is older than the site's")
 	return cmd
 }
 

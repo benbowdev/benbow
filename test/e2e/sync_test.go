@@ -125,6 +125,16 @@ func TestSync(t *testing.T) {
 		Database string   `json:"database"`
 		URLFrom  string   `json:"url_from"`
 		Snapshot string   `json:"snapshot"`
+		Backup   string   `json:"backup"`
+	}
+	// gunzipped reads a push backup's database dump.
+	gunzipped := func(path string) string {
+		t.Helper()
+		out, err := exec.Command("/usr/bin/gunzip", "-c", path).Output()
+		if err != nil {
+			t.Fatalf("gunzip %s: %v", path, err)
+		}
+		return string(out)
 	}
 	var dry result
 	if err := json.Unmarshal(h.mustBenbow("pull", "shop", "stage", "--dry-run"), &dry); err != nil || len(dry.Files) != 1 || dry.Snapshot != "" {
@@ -155,7 +165,27 @@ func TestSync(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(local, "wp-content", "uploads", "local.txt"), []byte("from local"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	h.mustBenbow("push", "shop", "stage", "--yes")
+	if err := os.WriteFile(filepath.Join(local, "wp-content", "uploads", "prod.txt"), []byte("changed locally"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var pushed result
+	data = h.mustBenbow("push", "shop", "stage", "--yes")
+	if err := json.Unmarshal(data, &pushed); err != nil || pushed.Backup == "" {
+		t.Fatalf("push = %s, %v", data, err)
+	}
+	// The push saved what it replaced: the remote database and prod.txt.
+	if dump := gunzipped(filepath.Join(pushed.Backup, "database.sql.gz")); !strings.Contains(dump, "Production Blog") {
+		t.Fatal("the remote database saved before the push lacks its blogname")
+	}
+	if b, err := os.ReadFile(filepath.Join(pushed.Backup, "files", "wp-content", "uploads", "prod.txt")); err != nil || string(b) != "from production" {
+		t.Fatalf("replaced file saved: %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(pushed.Backup, "files", "wp-content", "uploads", "local.txt")); !os.IsNotExist(err) {
+		t.Fatal("a file new on the server was \"saved\" too")
+	}
+	if b, _ := os.ReadFile(filepath.Join(uploads, "prod.txt")); string(b) != "changed locally" {
+		t.Fatalf("prod.txt after push = %q", b)
+	}
 	if got := wp("prod", "option", "get", "blogname"); got != "Local Change" {
 		t.Fatalf("staging blogname after push = %q", got)
 	}
@@ -191,7 +221,14 @@ func TestSync(t *testing.T) {
 	}
 	// Push through the bridge too.
 	wp("shop", "option", "update", "blogname", "Bridge Push")
-	h.mustBenbow("push", "shop", "files", "--yes", "--no-files")
+	var bridged result
+	data = h.mustBenbow("push", "shop", "files", "--yes", "--no-files")
+	if err := json.Unmarshal(data, &bridged); err != nil || bridged.Backup == "" {
+		t.Fatalf("bridge push = %s, %v", data, err)
+	}
+	if dump := gunzipped(filepath.Join(bridged.Backup, "database.sql.gz")); !strings.Contains(dump, "Through The Bridge") {
+		t.Fatal("the remote database saved through the bridge lacks its blogname")
+	}
 	if got := wp("prod", "option", "get", "blogname"); got != "Bridge Push" {
 		t.Fatalf("staging blogname after the bridge push = %q", got)
 	}

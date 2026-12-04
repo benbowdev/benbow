@@ -359,6 +359,28 @@ Format: **decision** (date) — why. *Not chosen:* alternatives.
   removed)** (2026-11-03) — shared hosting is common among the users.
 - **SSH passwords in the keychain, given to ssh through `benbow askpass`**
   (2026-11-03).
+- **A push saves what it replaces and checks the server first**
+  (2026-12-04) — the first real push to a shared host (Aruba, FTPS and
+  the bridge) went wrong four ways: the FTP login `123456@aruba.it` was
+  refused (the `@` rule is for ssh's `user@host`), the import stopped on
+  `utf8mb4_unicode_520_ci` and left the database half replaced, the new
+  theme needed PHP 8.2 on a PHP 8.1 server, and 77 files arrived empty or
+  cut short while the server answered "226 Transfer complete". FTP logins
+  may now contain `@`, and line breaks are refused for every transport.
+  FTPS stays on TLS 1.2, since that server loses the end of uploads over
+  TLS 1.3, and Benbow reads back the size of every upload (SIZE, SFTP
+  stat). Before changing anything, the push reads the server's PHP version
+  and refuses an older one unless `--ignore-php` is given. It saves the
+  remote database (read back to the end) and the files it will replace
+  into `data/backups/<site>/push-<remote>-<time>`, keeping the last 5. It
+  rewrites table definitions for collations the server lacks
+  (`mysql.Compat`, rows untouched) and, if the import still fails, loads
+  the saved database back. Over SSH the PHP check only warns: the
+  command line PHP may not be the web one. *Not chosen:* importing into
+  temporary tables and swapping them (needs RENAME rights shared hosts
+  may not give, and twice the space), a server-side backup folder (fills
+  the client's hosting), rewriting collations everywhere (a modern server
+  would lose utf8mb4_0900 ordering for nothing).
 - **MySQL 5.7 as an optional second server, chosen per site like
   PostgreSQL** (2026-11-13) — Reddit feedback: old client sites are tested
   against the server they ran on. Oracle never shipped 5.7 for Apple

@@ -146,6 +146,10 @@ type BridgeInfo struct {
 	Tables   int    `json:"tables"`
 	Home     string `json:"home,omitempty"`
 	PHP      string `json:"php"`
+	// MySQL is the server's version; Known lists which of
+	// mysql.CompatNames it has.
+	MySQL string   `json:"mysql,omitempty"`
+	Known []string `json:"known,omitempty"`
 }
 
 // Info asks the bridge about the database.
@@ -253,7 +257,13 @@ if ($a === 'info') {
 	if ($prefix !== '' && ($h = $db->query("SELECT option_value FROM ` + "`" + `{$prefix}options` + "`" + ` WHERE option_name = 'home'"))) {
 		$row = $h->fetch_row(); $home = $row ? $row[0] : '';
 	}
-	exit(json_encode(array('database' => $name, 'tables' => $r ? $r->num_rows : 0, 'home' => $home, 'php' => PHP_VERSION)));
+	// The collations and character sets an older server may lack: the
+	// push rewrites the dump for the ones missing here.
+	$known = array();
+	foreach (array("SHOW COLLATION WHERE Collation IN ('utf8mb4_0900_ai_ci', 'utf8mb4_unicode_520_ci')", "SHOW CHARACTER SET WHERE Charset IN ('utf8mb3', 'utf8mb4')") as $sql) {
+		if ($q = $db->query($sql)) { while ($row = $q->fetch_row()) { $known[] = $row[0]; } }
+	}
+	exit(json_encode(array('database' => $name, 'tables' => $r ? $r->num_rows : 0, 'home' => $home, 'php' => PHP_VERSION, 'mysql' => $db->server_info, 'known' => $known)));
 }
 
 if ($a === 'dump') {

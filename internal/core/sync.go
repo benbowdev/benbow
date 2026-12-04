@@ -89,8 +89,13 @@ func (c *Core) SetRemote(ctx context.Context, r store.Remote, password *string) 
 		return r, errcode.Errorf(errcode.InvalidInput, "transport must be ssh, sftp, ftp or ftps")
 	case !remoteHostRe.MatchString(r.Host):
 		return r, errcode.Newf(errcode.InvalidInput, "bad host %q", r.Host)
-	case r.User == "" || strings.ContainsAny(r.User, " @:/\n\x00") || strings.HasPrefix(r.User, "-"):
-		return r, errcode.Errorf(errcode.InvalidInput, "a user is needed (no spaces, @, : or /, not starting with -)")
+	case r.User == "" || strings.ContainsAny(r.User, "\r\n\x00"):
+		return r, errcode.Errorf(errcode.InvalidInput, "a user is needed (on one line)")
+	case (r.Transport == remote.SSH || r.Transport == remote.SFTP) && (strings.ContainsAny(r.User, " @:/") || strings.HasPrefix(r.User, "-")):
+		// ssh gets user@host: "@" would change the host, a leading "-" would
+		// be an option. FTP logins only travel in USER, so Aruba's
+		// "123456@aruba.it" is fine there.
+		return r, errcode.Errorf(errcode.InvalidInput, "an SSH user has no spaces, @, : or / and does not start with -")
 	case r.Path == "" || strings.ContainsAny(r.Path, "\n\x00"):
 		return r, errcode.Errorf(errcode.InvalidInput, "the remote project folder is needed")
 	case !strings.HasPrefix(r.URL, "https://") && !strings.HasPrefix(r.URL, "http://"):
@@ -194,6 +199,8 @@ type SyncOptions struct {
 	DryRun bool
 	// NoFiles and NoDatabase leave one of them out.
 	NoFiles, NoDatabase bool
+	// IgnorePHP pushes even to a server whose PHP is older than the site's.
+	IgnorePHP bool
 }
 
 // SyncResult reports a pull or push.
@@ -210,6 +217,9 @@ type SyncResult struct {
 	URLTo    string `json:"url_to,omitempty"`
 	// Snapshot is taken before a pull (to undo it) or a push.
 	Snapshot string `json:"snapshot,omitempty"`
+	// Backup is the folder where a push saved the remote database and the
+	// files it replaced.
+	Backup string `json:"backup,omitempty"`
 	// Steps say what happened (or would), in words.
 	Steps []string `json:"steps"`
 }
@@ -480,9 +490,7 @@ func (c *Core) pullDatabase(ctx context.Context, srv remote.Server, r store.Remo
 // for WordPress when it has one, else mysqldump with the project's
 // credentials (sent on stdin, never on the command line).
 func sshDump(ctx context.Context, srv remote.Server, r store.Remote, w io.Writer) error {
-	var probe bytes.Buffer
-	_ = srv.Run(ctx, "cd "+remote.Quote(r.Path)+" && test -f wp-config.php -o -f ../wp-config.php && command -v wp", nil, &probe)
-	if strings.TrimSpace(probe.String()) != "" {
+	if sshHasWP(ctx, srv, r) {
 		return srv.Run(ctx, "cd "+remote.Quote(r.Path)+" && wp db export - --single-transaction --quiet", nil, w)
 	}
 	creds, db, err := remoteDBSettings(ctx, srv, r)
@@ -570,49 +578,101 @@ func (c *Core) push(ctx context.Context, name, remoteName string, opts SyncOptio
 	if err != nil {
 		return SyncResult{}, err
 	}
+	pushDB := !opts.NoDatabase && site.Database != "" && (site.Framework == FrameworkWordPress || site.Framework == FrameworkLaravel)
+	if pushDB && engineOf(site) == EnginePostgres {
+		return SyncResult{}, errcode.Errorf(errcode.Unsupported, "pushing PostgreSQL databases is not supported yet")
+	}
 	res := SyncResult{Site: name, Remote: r.Name, DryRun: opts.DryRun, Files: []string{}, Steps: []string{}}
 	localURL := siteURL(site, c.publicHTTPS(ctx))
-	if !opts.DryRun {
+	var facts remoteFacts
+	backup, dbBackup := "", ""
+	if opts.DryRun {
+		res.Steps = append(res.Steps, "first: check the server's PHP version and save its database and the files about to be replaced")
+	} else {
 		snap, err := c.createSnapshot(ctx, name, SnapshotManual, "before pushing to "+r.Name, "")
 		if err != nil {
 			return res, err
 		}
 		res.Snapshot = snap.ID
+		// Learn about the server and save its database before changing
+		// anything on it.
+		backup = c.pushBackupDir(name, r.Name)
+		if pushDB {
+			dbBackup = filepath.Join(backup, "database.sql.gz")
+		}
+		facts, err = c.prepareRemote(ctx, srv, r, dbBackup)
+		switch {
+		case err != nil && pushDB:
+			return res, err
+		case err != nil:
+			res.Steps = append(res.Steps, "could not read the server's PHP version: "+err.Error())
+		case dbBackup != "":
+			res.Backup = backup
+			res.Steps = append(res.Steps, "remote database saved to "+dbBackup)
+		}
+		if facts.PHP != "" && phpOlder(facts.PHP, site.PHPMinor) {
+			msg := fmt.Sprintf("the server runs PHP %s, older than the site's %s", facts.PHP, site.PHPMinor)
+			if facts.WebPHP && !opts.IgnorePHP {
+				return res, errcode.Errorf(errcode.Conflict, msg+": change the server's PHP version (or the site's, benbow site php), or push anyway with --ignore-php; nothing was changed on the server")
+			}
+			if facts.WebPHP {
+				res.Steps = append(res.Steps, msg+" (pushed anyway: --ignore-php)")
+			} else {
+				res.Steps = append(res.Steps, msg+" (command line PHP: the web one may differ)")
+			}
+		}
 	}
 	if !opts.NoFiles {
-		changed, err := c.pushFiles(ctx, srv, r, projectRoot(site), opts.DryRun)
+		changed, saved, err := c.pushFiles(ctx, srv, r, projectRoot(site), opts.DryRun, filepath.Join(backup, "files"))
+		if saved > 0 {
+			res.Backup = backup
+			res.Steps = append(res.Steps, fmt.Sprintf("%d remote files saved to %s before being replaced", saved, filepath.Join(backup, "files")))
+		}
 		if err != nil {
 			return res, err
 		}
 		res.Files = changed
 		res.Steps = append(res.Steps, fmt.Sprintf("%d files to %s", len(changed), strings.Join(r.Paths, ", ")))
 	}
-	if !opts.NoDatabase && site.Database != "" && (site.Framework == FrameworkWordPress || site.Framework == FrameworkLaravel) {
-		if engineOf(site) == EnginePostgres {
-			return res, errcode.Errorf(errcode.Unsupported, "pushing PostgreSQL databases is not supported yet")
-		}
+	if pushDB {
 		res.Database = "the remote site's"
 		res.URLFrom, res.URLTo = localURL, r.URL
 		res.Steps = append(res.Steps, "replace the remote database with the local one (addresses "+localURL+" → "+r.URL+")")
 		if !opts.DryRun {
-			if err := c.pushDatabase(ctx, srv, r, site, localURL); err != nil {
-				return res, err
+			if err := c.pushDatabase(ctx, srv, r, site, localURL, facts.Known); err != nil {
+				// Put the remote database back as it was.
+				if rerr := c.restoreRemoteDB(ctx, srv, r, dbBackup, facts.Known); rerr != nil {
+					return res, fmt.Errorf("%w; putting the remote database back also failed (%w): its copy is %s", err, rerr, dbBackup)
+				}
+				return res, fmt.Errorf("%w; the remote database was put back as it was (copy in %s)", err, dbBackup)
 			}
 		}
 	}
 	return res, nil
 }
 
-func (c *Core) pushFiles(ctx context.Context, srv remote.Server, r store.Remote, root string, dryRun bool) ([]string, error) {
-	var all []string
+// pushFiles uploads the changed files of the synced folders. Unless
+// dryRun, the remote files about to be replaced are first copied into
+// backup (saved counts them).
+func (c *Core) pushFiles(ctx context.Context, srv remote.Server, r store.Remote, root string, dryRun bool, backup string) (all []string, saved int, err error) {
 	skip := remote.Skipper(r.Excludes)
 	for _, p := range r.Paths {
 		local := filepath.Join(root, filepath.FromSlash(p))
 		remoteDir := path.Join(r.Path, p)
 		if srv.Transport == remote.SSH {
-			changed, err := srv.Rsync(ctx, local+"/", srv.User+"@"+srv.Host+":"+remoteDir+"/", r.Excludes, dryRun)
+			changed, err := srv.Rsync(ctx, local+"/", srv.User+"@"+srv.Host+":"+remoteDir+"/", r.Excludes, true)
 			if err != nil {
-				return all, err
+				return all, saved, err
+			}
+			if !dryRun {
+				dst := filepath.Join(backup, filepath.FromSlash(p))
+				if err := sshBackupFiles(ctx, srv, remoteDir, changed, dst); err != nil {
+					return all, saved, err
+				}
+				saved += countFiles(dst)
+				if changed, err = srv.Rsync(ctx, local+"/", srv.User+"@"+srv.Host+":"+remoteDir+"/", r.Excludes, false); err != nil {
+					return all, saved, err
+				}
 			}
 			for _, f := range changed {
 				all = append(all, path.Join(p, f))
@@ -621,12 +681,12 @@ func (c *Core) pushFiles(ctx context.Context, srv remote.Server, r store.Remote,
 		}
 		fs, err := srv.Open(ctx)
 		if err != nil {
-			return all, err
+			return all, saved, err
 		}
 		loc, err := remote.LocalFiles(local, skip)
 		if err != nil {
 			_ = fs.Close()
-			return all, err
+			return all, saved, err
 		}
 		rem, err := fs.Walk(ctx, remoteDir, skip)
 		if err != nil {
@@ -639,32 +699,70 @@ func (c *Core) pushFiles(ctx context.Context, srv remote.Server, r store.Remote,
 			if dryRun {
 				continue
 			}
+			if old, ok := rem[rel]; ok && !old.Dir {
+				if err := saveRemoteFile(ctx, fs, path.Join(remoteDir, rel), filepath.Join(backup, filepath.FromSlash(p), filepath.FromSlash(rel))); err != nil {
+					_ = fs.Close()
+					return all, saved, err
+				}
+				saved++
+			}
 			if err := fs.MkdirAll(ctx, path.Dir(path.Join(remoteDir, rel))); err != nil {
 				_ = fs.Close()
-				return all, err
+				return all, saved, err
 			}
 			f, err := os.Open(filepath.Join(local, filepath.FromSlash(rel)))
 			if err != nil {
 				_ = fs.Close()
-				return all, fmt.Errorf("open %s: %w", rel, err)
+				return all, saved, fmt.Errorf("open %s: %w", rel, err)
 			}
 			err = fs.Put(ctx, path.Join(remoteDir, rel), f)
 			_ = f.Close()
 			if err != nil {
 				_ = fs.Close()
-				return all, err
+				return all, saved, err
 			}
 		}
 		_ = fs.Close()
 	}
 	slices.Sort(all)
-	return all, nil
+	return all, saved, nil
+}
+
+// saveRemoteFile downloads a remote file into a push backup.
+func saveRemoteFile(ctx context.Context, fs remote.FS, p, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", filepath.Dir(dst), err)
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", dst, err)
+	}
+	err = fs.Get(ctx, p, f)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("save %s before replacing it: %w", p, err)
+	}
+	return nil
+}
+
+// countFiles counts the regular files under dir.
+func countFiles(dir string) int {
+	n := 0
+	_ = filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			n++
+		}
+		return nil
+	})
+	return n
 }
 
 // pushDatabase sends the local database to the remote, with the local
 // address replaced by the remote one (WordPress: wp search-replace
 // --export, which leaves the local database unchanged).
-func (c *Core) pushDatabase(ctx context.Context, srv remote.Server, r store.Remote, site store.Site, localURL string) error {
+func (c *Core) pushDatabase(ctx context.Context, srv remote.Server, r store.Remote, site store.Site, localURL string, known []string) error {
 	sqlFile := filepath.Join(c.Layout.Tmp, "push-"+site.Name+"-"+time.Now().Format("150405")+".sql")
 	defer os.Remove(sqlFile)
 	if site.Framework == FrameworkWordPress {
@@ -699,58 +797,5 @@ func (c *Core) pushDatabase(ctx context.Context, srv remote.Server, r store.Remo
 		return fmt.Errorf("open %s: %w", sqlFile, err)
 	}
 	defer raw.Close()
-	// The dump without CREATE DATABASE/USE/DEFINER: it goes into whatever
-	// database the remote site uses.
-	// Like mysqldump's own header: WordPress tables have zero-date defaults
-	// that a strict SQL mode refuses.
-	header := strings.NewReader("SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO';\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n")
-	pr, pw := io.Pipe()
-	go func() { _ = pw.CloseWithError(mysql.Clean(io.MultiReader(header, raw), pw)) }()
-	if srv.Transport == remote.SSH {
-		var probe bytes.Buffer
-		_ = srv.Run(ctx, "cd "+remote.Quote(r.Path)+" && test -f wp-config.php -o -f ../wp-config.php && command -v wp", nil, &probe)
-		if strings.TrimSpace(probe.String()) != "" {
-			return srv.Run(ctx, "cd "+remote.Quote(r.Path)+" && wp db import - --quiet", pr, io.Discard)
-		}
-		creds, db, err := remoteDBSettings(ctx, srv, r)
-		if err != nil {
-			return err
-		}
-		// Credentials go through a private file that is removed at once:
-		// stdin carries the SQL.
-		cnf := "$HOME/.benbow-push-" + time.Now().Format("150405") + ".cnf"
-		if err := srv.Run(ctx, "umask 077 && cat > "+cnf, strings.NewReader(remoteClientOptions(creds)), io.Discard); err != nil {
-			return err
-		}
-		return srv.Run(ctx, "mysql --defaults-extra-file="+cnf+" "+remote.Quote(db)+"; rc=$?; rm -f "+cnf+"; exit $rc", pr, io.Discard)
-	}
-	gzPath := sqlFile + ".gz"
-	defer os.Remove(gzPath)
-	gf, err := os.OpenFile(gzPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", gzPath, err)
-	}
-	zw := gzip.NewWriter(gf)
-	_, err = io.Copy(zw, pr)
-	if cerr := zw.Close(); err == nil {
-		err = cerr
-	}
-	if cerr := gf.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return fmt.Errorf("compress the database: %w", err)
-	}
-	return c.withBridge(ctx, srv, r, func(b remote.Bridge) error {
-		f, err := os.Open(gzPath)
-		if err != nil {
-			return fmt.Errorf("open %s: %w", gzPath, err)
-		}
-		defer f.Close()
-		fi, err := f.Stat()
-		if err != nil {
-			return fmt.Errorf("stat %s: %w", gzPath, err)
-		}
-		return b.Import(ctx, f, fi.Size())
-	})
+	return c.sendRemoteDB(ctx, srv, r, raw, known)
 }

@@ -169,6 +169,88 @@ func Clean(r io.Reader, w io.Writer) error {
 	return nil
 }
 
+// CompatNames are the collations and character sets a dump from MySQL 8
+// may use that older servers (MySQL 5.x, MariaDB before 10.2 or 10.6)
+// lack. Ask the target which of them it has, then pass the answer to
+// Compat.
+var CompatNames = []string{"utf8mb4_0900_ai_ci", "utf8mb4_unicode_520_ci", "utf8mb3", "utf8mb4"}
+
+var (
+	coll0900Re = regexp.MustCompile(`\butf8mb4_0900_[a-z_]+\b`)
+	coll520Re  = regexp.MustCompile(`\butf8mb4_unicode_520_ci\b`)
+	utf8mb3Re  = regexp.MustCompile(`\butf8mb3(_[a-z0-9_]+)?\b`)
+)
+
+// Compat rewrites a dump for a server that lacks some of CompatNames
+// (known says which it has): utf8mb4_0900_* becomes utf8mb4_unicode_520_ci
+// or utf8mb4_unicode_ci, utf8mb4_unicode_520_ci becomes utf8mb4_unicode_ci
+// and utf8mb3 becomes utf8, its older name. Only table and view
+// definitions and SET NAMES lines change, never the rows. Without utf8mb4
+// in known (nothing could be asked) the dump passes unchanged.
+func Compat(r io.Reader, w io.Writer, known []string) error {
+	has := func(n string) bool {
+		for _, k := range known {
+			if strings.EqualFold(k, n) {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("utf8mb4") {
+		_, err := io.Copy(w, r)
+		return err //nolint:wrapcheck // plain copy
+	}
+	to0900 := "utf8mb4_unicode_ci"
+	if has("utf8mb4_unicode_520_ci") {
+		to0900 = "utf8mb4_unicode_520_ci"
+	}
+	fix := func(line string) string {
+		if !has("utf8mb4_0900_ai_ci") {
+			line = strings.ReplaceAll(line, "utf8mb4_0900_bin", "utf8mb4_bin")
+			line = coll0900Re.ReplaceAllString(line, to0900)
+		}
+		if !has("utf8mb4_unicode_520_ci") {
+			line = coll520Re.ReplaceAllString(line, "utf8mb4_unicode_ci")
+		}
+		if !has("utf8mb3") {
+			line = utf8mb3Re.ReplaceAllString(line, "utf8$1")
+		}
+		return line
+	}
+	br := bufio.NewReaderSize(r, 1<<20)
+	bw := bufio.NewWriterSize(w, 1<<20)
+	ddl := false
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			t := strings.TrimLeft(line, " ")
+			if !ddl && (strings.HasPrefix(t, "CREATE TABLE") || strings.HasPrefix(t, "CREATE ALGORITHM") || strings.HasPrefix(t, "CREATE VIEW") ||
+				strings.HasPrefix(t, "/*!50001 CREATE") || strings.HasPrefix(t, "SET NAMES") || strings.HasPrefix(t, "/*!40101 SET")) {
+				ddl = true
+			}
+			if ddl {
+				line = fix(line)
+				if e := strings.TrimRight(line, " \r\n"); strings.HasSuffix(e, ";") {
+					ddl = false
+				}
+			}
+			if _, werr := bw.WriteString(line); werr != nil {
+				return fmt.Errorf("write dump: %w", werr)
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read dump: %w", err)
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("write dump: %w", err)
+	}
+	return nil
+}
+
 // Copy dumps db from src and loads it into dstDB on Benbow's server,
 // streaming (nothing is written to disk) and cleaned (see Clean).
 func Copy(ctx context.Context, mysqldump, client string, src Server, db string, dstPort int, dstPassword, dstDB string) error {

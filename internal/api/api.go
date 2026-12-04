@@ -788,11 +788,12 @@ func Handler(b Backend) http.Handler {
 				DryRun     bool `json:"dry_run"`
 				NoFiles    bool `json:"no_files"`
 				NoDatabase bool `json:"no_database"`
+				IgnorePHP  bool `json:"ignore_php"`
 			}
 			if err := decode(body, &req); err != nil {
 				return nil, err
 			}
-			o := core.SyncOptions{DryRun: req.DryRun, NoFiles: req.NoFiles, NoDatabase: req.NoDatabase}
+			o := core.SyncOptions{DryRun: req.DryRun, NoFiles: req.NoFiles, NoDatabase: req.NoDatabase, IgnorePHP: req.IgnorePHP && op == "push"}
 			if op == "push" {
 				return b.Push(r.Context(), r.PathValue("name"), r.PathValue("remote"), o)
 			}

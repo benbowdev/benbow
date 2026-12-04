@@ -210,7 +210,7 @@ func (s Server) Open(ctx context.Context) (FS, error) {
 		}
 		opts := []ftp.DialOption{ftp.DialWithContext(ctx), ftp.DialWithTimeout(30 * time.Second)}
 		if s.Transport == FTPS {
-			opts = append(opts, ftp.DialWithExplicitTLS(&tls.Config{ServerName: s.Host, MinVersion: tls.VersionTLS12}))
+			opts = append(opts, ftp.DialWithExplicitTLS(ftpsTLS(s.Host)))
 		}
 		c, err := ftp.Dial(s.Host+":"+strconv.Itoa(port), opts...)
 		if err != nil {
@@ -223,6 +223,35 @@ func (s Server) Open(ctx context.Context) (FS, error) {
 		return &ftpFS{c: c}, nil
 	}
 	return nil, errcode.Newf(errcode.InvalidInput, "unknown transport %q (ssh, sftp, ftp, ftps)", s.Transport)
+}
+
+// ftpsTLS stays on TLS 1.2: some hosts' FTP servers (Aruba's, seen
+// 2026-12-04) lose the end of an upload sent over a TLS 1.3 data
+// connection and still answer "226 Transfer complete", leaving the file
+// empty or cut short.
+func ftpsTLS(host string) *tls.Config {
+	return &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12}
+}
+
+// countingReader counts what an upload read.
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err //nolint:wrapcheck // a reader passes its source's errors on
+}
+
+// checkStored compares what was sent with what the server kept: a server
+// can report success and still keep less.
+func checkStored(p string, sent, kept int64) error {
+	if kept != sent {
+		return errcode.Newf(errcode.Service, "the server kept %d of the %d bytes of %s: the upload was cut short", kept, sent, p)
+	}
+	return nil
 }
 
 type sftpFS struct {
@@ -273,12 +302,16 @@ func (f *sftpFS) Put(_ context.Context, p string, r io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("create %s: %w", p, err)
 	}
-	if _, err := io.Copy(w, r); err != nil {
+	n, err := io.Copy(w, r)
+	if err != nil {
 		_ = w.Close()
 		return fmt.Errorf("upload %s: %w", p, err)
 	}
 	if err := w.Close(); err != nil {
 		return fmt.Errorf("upload %s: %w", p, err)
+	}
+	if fi, err := f.c.Stat(p); err == nil {
+		return checkStored(p, n, fi.Size())
 	}
 	return nil
 }
@@ -346,8 +379,14 @@ func (f *ftpFS) Get(_ context.Context, p string, w io.Writer) error {
 }
 
 func (f *ftpFS) Put(_ context.Context, p string, r io.Reader) error {
-	if err := f.c.Stor(p, r); err != nil {
+	cr := &countingReader{r: r}
+	if err := f.c.Stor(p, cr); err != nil {
 		return fmt.Errorf("upload %s: %w", p, err)
+	}
+	// SIZE is not in the original FTP standard: a server without it is
+	// not checked.
+	if kept, err := f.c.FileSize(p); err == nil {
+		return checkStored(p, cr.n, kept)
 	}
 	return nil
 }
